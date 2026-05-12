@@ -2,7 +2,8 @@ import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const createSignedUrlMock = vi.fn()
 const getAppByAppIdPgMock = vi.fn()
-const getPgClientMock = vi.fn(() => ({}))
+const queryMock = vi.fn()
+const getPgClientMock = vi.fn(() => ({ query: queryMock }))
 const storageFromMock = vi.fn(() => ({
   createSignedUrl: createSignedUrlMock,
 }))
@@ -46,6 +47,7 @@ describe('files local read proxy', () => {
   beforeEach(() => {
     vi.resetModules()
     vi.clearAllMocks()
+    queryMock.mockResolvedValue({ rows: [] })
     globalThis.fetch = originalFetch
   })
 
@@ -132,5 +134,70 @@ describe('files local read proxy', () => {
     expect(response.status).toBe(200)
     expect(response.headers.get('cache-control')).toBe('public, max-age=60, no-transform')
     expect(response.headers.get('content-disposition')).toBe('attachment; filename="orgs/test-org/apps/test-app/local.txt"')
+  })
+
+  it('rejects registered bundle reads without the exact generated download key', async () => {
+    getAppByAppIdPgMock.mockResolvedValue({ app_id: 'test-app', owner_org: 'test-org' })
+    queryMock.mockResolvedValue({ rows: [{ expected_key: 'expected-checksum' }] })
+
+    const { app: files } = await import('../supabase/functions/_backend/files/files.ts')
+    const { createAllCatch, createHono } = await import('../supabase/functions/_backend/utils/hono.ts')
+    const { version } = await import('../supabase/functions/_backend/utils/version.ts')
+
+    const appGlobal = createHono('files', version)
+    appGlobal.route('/', files)
+    createAllCatch(appGlobal, 'files')
+
+    const response = await appGlobal.fetch(
+      new Request('http://localhost/read/attachments/orgs/test-org/apps/test-app/registered.zip'),
+      {},
+      { waitUntil: () => { } } as any,
+    )
+
+    expect(response.status).toBe(403)
+    expect(await response.json()).toMatchObject({ error: 'invalid_download_key' })
+
+    const mutatedResponse = await appGlobal.fetch(
+      new Request('http://localhost/read/attachments/orgs/test-org/apps/test-app/registered.zip?key=wrong-checksum'),
+      {},
+      { waitUntil: () => { } } as any,
+    )
+
+    expect(mutatedResponse.status).toBe(403)
+    expect(await mutatedResponse.json()).toMatchObject({ error: 'invalid_download_key' })
+    expect(createSignedUrlMock).not.toHaveBeenCalled()
+  })
+
+  it('allows registered bundle reads with the generated download key', async () => {
+    getAppByAppIdPgMock.mockResolvedValue({ app_id: 'test-app', owner_org: 'test-org' })
+    queryMock.mockResolvedValueOnce({ rows: [{ expected_key: 'expected-checksum' }] })
+    createSignedUrlMock.mockResolvedValue({
+      data: { signedUrl: 'https://storage.example/object?token=test' },
+      error: null,
+    })
+
+    globalThis.fetch = vi.fn(async () => new Response('registered bytes', {
+      headers: {
+        'content-type': 'application/zip',
+      },
+    })) as typeof fetch
+
+    const { app: files } = await import('../supabase/functions/_backend/files/files.ts')
+    const { createAllCatch, createHono } = await import('../supabase/functions/_backend/utils/hono.ts')
+    const { version } = await import('../supabase/functions/_backend/utils/version.ts')
+
+    const appGlobal = createHono('files', version)
+    appGlobal.route('/', files)
+    createAllCatch(appGlobal, 'files')
+
+    const response = await appGlobal.fetch(
+      new Request('http://localhost/read/attachments/orgs/test-org/apps/test-app/registered.zip?key=expected-checksum'),
+      {},
+      { waitUntil: () => { } } as any,
+    )
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe('registered bytes')
+    expect(createSignedUrlMock).toHaveBeenCalledWith('orgs/test-org/apps/test-app/registered.zip', 60)
   })
 })

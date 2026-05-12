@@ -35,6 +35,8 @@ type AppScopedAttachmentPath
   = | { kind: 'scoped', app_id: string, owner_org: string }
     | { kind: 'invalid_scoped' }
 
+type RegisteredAttachmentKey = { expected_key: string | null }
+
 export const app = new Hono<MiddlewareKeyVariables>()
 
 function isRetryableDurableObjectFetchError(error: unknown): boolean {
@@ -362,6 +364,59 @@ async function assertReadableAppScopedAttachment(c: Context, fileId: unknown): P
   }
 }
 
+async function assertValidRegisteredAttachmentKey(c: Context, fileId: unknown): Promise<void> {
+  const scopedPath = parseAppScopedAttachmentPath(fileId)
+  if (scopedPath?.kind !== 'scoped' || typeof fileId !== 'string') {
+    return
+  }
+
+  // Registered bundle and manifest objects are distributed through URLs with
+  // a key query parameter. Enforce it before serving stable proxy URLs.
+  const pgClient = getPgClient(c, false)
+  try {
+    const registered = await pgClient.query<RegisteredAttachmentKey>(
+      `
+        SELECT COALESCE(checksum, '') AS expected_key
+        FROM public.app_versions
+        WHERE owner_org = $1
+          AND app_id = $2
+          AND r2_path = $3
+          AND COALESCE(deleted, false) = false
+        UNION ALL
+        SELECT app_versions.id::text AS expected_key
+        FROM public.manifest
+        JOIN public.app_versions ON app_versions.id = manifest.app_version_id
+        WHERE app_versions.owner_org = $1
+          AND app_versions.app_id = $2
+          AND manifest.s3_path = $3
+          AND COALESCE(app_versions.deleted, false) = false
+      `,
+      [scopedPath.owner_org, scopedPath.app_id, fileId],
+    )
+
+    const expectedKeys = registered.rows
+      .map(({ expected_key: expectedKey }) => expectedKey)
+      .filter((expectedKey): expectedKey is string => expectedKey != null)
+    if (expectedKeys.length === 0) {
+      return
+    }
+
+    const providedKey = c.req.query('key')
+    if (providedKey === undefined || !expectedKeys.includes(providedKey)) {
+      throw new HTTPException(403, {
+        res: c.json({
+          error: 'invalid_download_key',
+          message: 'Invalid download key',
+          moreInfo: { requestId: c.get('requestId') },
+        }),
+      })
+    }
+  }
+  finally {
+    await closeClient(c, pgClient)
+  }
+}
+
 async function getSupabaseStorageResponse(c: Context, fileId: string): Promise<Response> {
   const { data: signedUrlData, error: signedUrlError } = await supabaseAdmin(c).storage.from('capgo').createSignedUrl(fileId, 60)
 
@@ -422,6 +477,7 @@ async function getSupabaseStorageResponse(c: Context, fileId: string): Promise<R
 async function getHandler(c: Context): Promise<Response> {
   const fileId = c.get('fileId')
   await assertReadableAppScopedAttachment(c, fileId)
+  await assertValidRegisteredAttachmentKey(c, fileId)
   cloudlog({ requestId: c.get('requestId'), message: 'getHandler files', fileId })
   if (getRuntimeKey() !== 'workerd') {
     cloudlog({ requestId: c.get('requestId'), message: 'getHandler files using supabase storage' })
